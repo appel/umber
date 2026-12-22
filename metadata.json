@@ -1,0 +1,6 @@
+{
+  "name": "Umber",
+  "description": "A calming brown noise generator with a live audio-synced organic visualizer, continuous background playback, and Material dark mode with Android dynamic color.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

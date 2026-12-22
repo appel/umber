@@ -1,0 +1,117 @@
+name: Build Debug APK & Release
+
+on:
+  push:
+    branches:
+      - '**'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-and-release
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build & Publish APK
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Compute build number and changelog
+        id: build_meta
+        env:
+          BEFORE_SHA: ${{ github.event.before }}
+          CURRENT_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          git fetch --tags --force
+
+          BUILD_DATE="$(date -u +%Y%m%d)"
+          MAX_NUM=0
+          while IFS= read -r tag; do
+            [ -z "$tag" ] && continue
+            num="${tag#build-${BUILD_DATE}.}"
+            if [[ "$num" =~ ^[0-9]+$ ]] && (( num > MAX_NUM )); then
+              MAX_NUM="$num"
+            fi
+          done < <(git tag -l "build-${BUILD_DATE}.*")
+
+          NEXT_NUM=$((MAX_NUM + 1))
+          BUILD_ID="${BUILD_DATE}.${NEXT_NUM}"
+          echo "build_id=${BUILD_ID}" >> "$GITHUB_OUTPUT"
+
+          PREV_REF=""
+          if [[ -n "${BEFORE_SHA:-}" && "$BEFORE_SHA" != "0000000000000000000000000000000000000000" ]] && git cat-file -e "${BEFORE_SHA}^{commit}" 2>/dev/null; then
+            PREV_REF="$BEFORE_SHA"
+          else
+            PREV_TAG="$(git tag -l 'build-*' --sort=-creatordate | head -n 1 || true)"
+            if [[ -n "$PREV_TAG" ]]; then
+              PREV_REF="$PREV_TAG"
+            fi
+          fi
+
+          {
+            echo "### Changes in this build"
+            echo ""
+            if [[ -n "$PREV_REF" ]] && [[ -n "$(git log --no-merges --oneline "${PREV_REF}..${CURRENT_SHA}" | head -n 1)" ]]; then
+              git log --no-merges -n 20 --pretty=format:"- %s (%h)" "${PREV_REF}..${CURRENT_SHA}"
+              echo ""
+            elif [[ -n "$PREV_REF" ]] && [[ -n "$(git log --oneline "${PREV_REF}..${CURRENT_SHA}" | head -n 1)" ]]; then
+              git log -n 20 --pretty=format:"- %s (%h)" "${PREV_REF}..${CURRENT_SHA}"
+              echo ""
+            else
+              git log -n 1 --pretty=format:"- %s (%h)" "${CURRENT_SHA}"
+              echo ""
+            fi
+          } > release_notes.md
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Prepare debug keystore
+        run: |
+          set -euo pipefail
+          if [ -f debug.keystore.base64 ]; then
+            base64 --decode debug.keystore.base64 > debug.keystore
+          elif [ ! -f debug.keystore ]; then
+            keytool -genkeypair -v \
+              -keystore debug.keystore \
+              -storepass android \
+              -alias androiddebugkey \
+              -keypass android \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -dname "CN=Android Debug,O=Android,C=US"
+          fi
+
+      - name: Build Debug APK
+        env:
+          BUILD_ID: ${{ steps.build_meta.outputs.build_id }}
+        run: |
+          set -euo pipefail
+          chmod +x ./gradlew
+          ./gradlew assembleDebug
+          mkdir -p dist
+          cp app/build/outputs/apk/debug/app-debug.apk "dist/umber-${BUILD_ID}.apk"
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ steps.build_meta.outputs.build_id }}
+          target_commitish: ${{ github.sha }}
+          name: Umber (build ${{ steps.build_meta.outputs.build_id }})
+          body_path: release_notes.md
+          files: dist/umber-${{ steps.build_meta.outputs.build_id }}.apk
